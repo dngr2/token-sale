@@ -545,6 +545,172 @@ contract TokenSaleTest is Test {
     }
 
     // ----------------------------------------------------------------------------------------
+    // Zero-token dust buy guard (hardening: a buy that rounds to 0 sale tokens must revert)
+    // ----------------------------------------------------------------------------------------
+
+    function _deployHighPrice() internal returns (TokenSale sale) {
+        // price = 2e18 payment per 1e18 sale token => tokensFor(1 wei) = 1 * 1e18 / 2e18 = 0.
+        TokenSale.SaleConfig memory cfg = _config(bytes32(0), 0, 0);
+        cfg.price = 2e18;
+        cfg.minPerWallet = 1; // allow a 1-wei contribution to reach the rounding edge
+        sale = new TokenSale(cfg, seller, FEE_BPS, feeRecipient);
+        saleToken.mint(address(sale), sale.saleTokensForHardCap());
+    }
+
+    function test_buy_dustRoundsToZeroTokens_reverts() public {
+        TokenSale sale = _deployHighPrice();
+        vm.warp(T0 + 200);
+        payToken.mint(alice, 1);
+        vm.startPrank(alice);
+        payToken.approve(address(sale), 1);
+        bytes32[] memory empty;
+        // Regression: before the guard this silently took the 1-wei payment for 0 sale tokens.
+        vm.expectRevert(TokenSale.ZeroAmount.selector);
+        sale.buy(1, empty);
+        vm.stopPrank();
+        assertEq(sale.raised(), 0);
+        assertEq(sale.contributed(alice), 0);
+    }
+
+    function test_buy_nonDustAtHighPrice_succeeds() public {
+        TokenSale sale = _deployHighPrice();
+        vm.warp(T0 + 200);
+        _buy(sale, alice, 2e18); // tokensFor = 1e18, above the dust edge
+        assertEq(sale.purchased(alice), 1e18);
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // claimFor: permissionless claim delivered to the buyer
+    // ----------------------------------------------------------------------------------------
+
+    function test_claimFor_deliversToBuyerNotCaller() public {
+        TokenSale sale = _deployPublic();
+        vm.warp(T0 + 200);
+        _buy(sale, alice, 100e18); // 200 sale tokens
+        vm.warp(uint256(endTime) + 1);
+
+        // bob (a stranger) triggers the claim; tokens go to alice, and bob's credit is unchanged.
+        vm.prank(bob);
+        sale.claimFor(alice);
+        assertEq(saleToken.balanceOf(alice), 200e18);
+        assertEq(saleToken.balanceOf(bob), 0);
+        assertEq(sale.claimed(alice), 200e18);
+        assertEq(sale.claimed(bob), 0);
+    }
+
+    function test_claimFor_thenSelfClaim_reverts() public {
+        TokenSale sale = _deployPublic();
+        vm.warp(T0 + 200);
+        _buy(sale, alice, 100e18);
+        vm.warp(uint256(endTime) + 1);
+        vm.prank(carol);
+        sale.claimFor(alice);
+        // alice already fully claimed via claimFor => her own claim now has nothing
+        vm.prank(alice);
+        vm.expectRevert(TokenSale.NothingToClaim.selector);
+        sale.claim();
+    }
+
+    function test_claimFor_beforeEnd_reverts() public {
+        TokenSale sale = _deployPublic();
+        vm.warp(T0 + 200);
+        _buy(sale, alice, 100e18);
+        vm.prank(bob);
+        vm.expectRevert(TokenSale.NotEnded.selector);
+        sale.claimFor(alice);
+    }
+
+    function test_claimFor_failedSale_reverts() public {
+        TokenSale sale = _deployPublic();
+        vm.warp(T0 + 200);
+        _buy(sale, alice, 50e18); // below soft cap
+        vm.warp(uint256(endTime) + 1);
+        vm.prank(bob);
+        vm.expectRevert(TokenSale.SaleFailed.selector);
+        sale.claimFor(alice);
+    }
+
+    function test_claimFor_respectsVesting() public {
+        uint64 cliff = 10 days;
+        uint64 duration = 100 days;
+        TokenSale sale = _deploy(bytes32(0), cliff, duration);
+        vm.warp(T0 + 200);
+        _buy(sale, alice, 100e18); // 200 sale tokens
+        uint256 total = sale.purchased(alice);
+        vm.warp(uint256(endTime) + 1);
+        // before cliff nothing is claimable, even via claimFor
+        vm.prank(bob);
+        vm.expectRevert(TokenSale.NothingToClaim.selector);
+        sale.claimFor(alice);
+        // halfway: claimFor delivers exactly the vested half to alice
+        vm.warp(uint256(endTime) + duration / 2);
+        vm.prank(bob);
+        sale.claimFor(alice);
+        assertEq(saleToken.balanceOf(alice), total / 2);
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // View set: saleState / refundable / userInfo
+    // ----------------------------------------------------------------------------------------
+
+    function test_saleState_transitions_success() public {
+        TokenSale sale = _deployPublic();
+        assertEq(uint256(sale.saleState()), uint256(TokenSale.SaleState.Pending));
+        vm.warp(T0 + 200);
+        assertEq(uint256(sale.saleState()), uint256(TokenSale.SaleState.Active));
+        _buy(sale, alice, SOFT_CAP);
+        vm.warp(uint256(endTime) + 1);
+        assertEq(uint256(sale.saleState()), uint256(TokenSale.SaleState.Succeeded));
+    }
+
+    function test_saleState_transitions_failure() public {
+        TokenSale sale = _deployPublic();
+        vm.warp(T0 + 200);
+        _buy(sale, alice, SOFT_CAP - 1);
+        vm.warp(uint256(endTime) + 1);
+        assertEq(uint256(sale.saleState()), uint256(TokenSale.SaleState.Failed));
+    }
+
+    function test_refundable_view_tracksState() public {
+        TokenSale sale = _deployPublic();
+        vm.warp(T0 + 200);
+        _buy(sale, alice, 50e18);
+        // during the sale nothing is refundable yet
+        assertEq(sale.refundable(alice), 0);
+        vm.warp(uint256(endTime) + 1);
+        assertEq(sale.refundable(alice), 50e18);
+        vm.prank(alice);
+        sale.refund();
+        assertEq(sale.refundable(alice), 0); // consumed
+    }
+
+    function test_refundable_zeroOnSuccess() public {
+        TokenSale sale = _deployPublic();
+        vm.warp(T0 + 200);
+        _buy(sale, alice, SOFT_CAP);
+        vm.warp(uint256(endTime) + 1);
+        assertEq(sale.refundable(alice), 0);
+    }
+
+    function test_userInfo_bundlesState() public {
+        TokenSale sale = _deployPublic();
+        vm.warp(T0 + 200);
+        _buy(sale, alice, 100e18); // 200 sale tokens
+        vm.warp(uint256(endTime) + 1);
+        (uint256 c, uint256 p, uint256 cl, uint256 clm, uint256 rf) = sale.userInfo(alice);
+        assertEq(c, 100e18);
+        assertEq(p, 200e18);
+        assertEq(cl, 0);
+        assertEq(clm, 200e18); // fully claimable (no vesting)
+        assertEq(rf, 0);
+        vm.prank(alice);
+        sale.claim();
+        (,, cl, clm,) = sale.userInfo(alice);
+        assertEq(cl, 200e18);
+        assertEq(clm, 0);
+    }
+
+    // ----------------------------------------------------------------------------------------
     // Constructor validation
     // ----------------------------------------------------------------------------------------
 

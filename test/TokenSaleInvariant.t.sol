@@ -72,6 +72,17 @@ contract SaleHandler is Test {
         } catch {}
     }
 
+    function claimFor(uint256 callerSeed, uint256 actorSeed) external {
+        address caller = _actor(callerSeed);
+        address actor = _actor(actorSeed);
+        uint256 before = saleToken.balanceOf(actor);
+        vm.prank(caller);
+        try sale.claimFor(actor) {
+            // Tokens always accrue to the buyer (actor), regardless of caller.
+            ghostClaimed += saleToken.balanceOf(actor) - before;
+        } catch {}
+    }
+
     function refund(uint256 actorSeed) external {
         address actor = _actor(actorSeed);
         uint256 before = payToken.balanceOf(actor);
@@ -175,6 +186,31 @@ contract TokenSaleInvariantTest is Test {
             }
             assertEq(handler.ghostProceedsToSeller(), 0);
             assertEq(handler.ghostFeeToRecipient(), 0);
+        }
+    }
+
+    /// @notice No buyer can ever be credited more sale tokens than they purchased, and the total
+    ///         claimed across all buyers never exceeds the tokens actually sold.
+    function invariant_noOverClaim() public view {
+        uint256 n = handler.buyersLength();
+        uint256 totalClaimed;
+        for (uint256 i; i < n; ++i) {
+            address b = handler.buyerAt(i);
+            assertLe(sale.claimed(b), sale.purchased(b));
+            totalClaimed += sale.claimed(b);
+        }
+        assertLe(totalClaimed, sale.soldTokens());
+    }
+
+    /// @notice `saleState()` agrees with the boolean settlement views at all times.
+    function invariant_saleStateConsistent() public view {
+        TokenSale.SaleState s = sale.saleState();
+        if (s == TokenSale.SaleState.Succeeded) {
+            assertTrue(sale.succeeded());
+        } else if (s == TokenSale.SaleState.Failed) {
+            assertTrue(sale.failed());
+        } else {
+            assertFalse(sale.hasEnded());
         }
     }
 

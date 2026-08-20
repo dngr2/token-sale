@@ -62,6 +62,16 @@ contract TokenSale is ReentrancyGuard, Ownable {
     /// @notice Whether the seller has withdrawn leftover sale tokens.
     bool public saleTokensWithdrawn;
 
+    /// @notice Lifecycle state of the sale for frontends/integrations.
+    /// @dev `Pending` before `startTime`; `Active` within the window; after `endTime` it settles to
+    ///      `Succeeded` (raised >= softCap) or `Failed` (raised < softCap).
+    enum SaleState {
+        Pending,
+        Active,
+        Succeeded,
+        Failed
+    }
+
     struct SaleConfig {
         address saleToken;
         address paymentToken;
@@ -182,6 +192,33 @@ contract TokenSale is ReentrancyGuard, Ownable {
         return vestedAmount(buyer) - claimed[buyer];
     }
 
+    /// @notice Payment currently refundable to `buyer` (their contribution on a failed sale, else 0).
+    function refundable(address buyer) public view returns (uint256) {
+        if (!failed() || refunded[buyer]) return 0;
+        return contributed[buyer];
+    }
+
+    /// @notice Current lifecycle state of the sale.
+    function saleState() public view returns (SaleState) {
+        if (block.timestamp < startTime) return SaleState.Pending;
+        if (!hasEnded()) return SaleState.Active;
+        return raised >= softCap ? SaleState.Succeeded : SaleState.Failed;
+    }
+
+    /// @notice Bundled per-buyer view for frontends.
+    /// @return contributed_ Payment contributed by `buyer`.
+    /// @return purchased_ Sale tokens purchased by `buyer`.
+    /// @return claimed_ Sale tokens already claimed by `buyer`.
+    /// @return claimable_ Sale tokens currently claimable (success path).
+    /// @return refundable_ Payment currently refundable (failure path).
+    function userInfo(address buyer)
+        external
+        view
+        returns (uint256 contributed_, uint256 purchased_, uint256 claimed_, uint256 claimable_, uint256 refundable_)
+    {
+        return (contributed[buyer], purchased[buyer], claimed[buyer], claimable(buyer), refundable(buyer));
+    }
+
     // --------------------------------------------------------------------------------------------
     // Buy
     // --------------------------------------------------------------------------------------------
@@ -217,6 +254,9 @@ contract TokenSale is ReentrancyGuard, Ownable {
         if (newRaised > hardCap) revert HardCapExceeded();
 
         uint256 tokensOut = tokensFor(received);
+        // Guard against dust buys that round to zero sale tokens: the buyer would pay yet receive
+        // nothing (and could never claim it). Reject instead of silently taking the payment.
+        if (tokensOut == 0) revert ZeroAmount();
         uint256 newSold = soldTokens + tokensOut;
         if (saleToken.balanceOf(address(this)) < newSold) revert Underfunded();
 
@@ -234,16 +274,30 @@ contract TokenSale is ReentrancyGuard, Ownable {
 
     /// @notice Claim vested sale tokens after a successful sale.
     function claim() external nonReentrant {
+        _claim(msg.sender);
+    }
+
+    /// @notice Claim vested sale tokens on behalf of `buyer`, delivering them to `buyer`.
+    /// @dev Permissionless: anyone can pay gas to push a buyer's vested tokens to them, but the
+    ///      tokens (and the `claimed` credit) always accrue to `buyer`, never to the caller. Useful
+    ///      for automated / batched distribution without giving up the buyer's custody.
+    function claimFor(address buyer) external nonReentrant {
+        _claim(buyer);
+    }
+
+    /// @dev Shared claim logic. Vested-minus-claimed tokens are sent to `buyer`. CEI + nonReentrant.
+    function _claim(address buyer) internal {
         if (!hasEnded()) revert NotEnded();
         if (!succeeded()) revert SaleFailed();
 
-        uint256 amount = vestedAmount(msg.sender) - claimed[msg.sender];
+        uint256 alreadyClaimed = claimed[buyer];
+        uint256 amount = vestedAmount(buyer) - alreadyClaimed;
         if (amount == 0) revert NothingToClaim();
 
-        claimed[msg.sender] += amount;
-        saleToken.safeTransfer(msg.sender, amount);
+        claimed[buyer] = alreadyClaimed + amount;
+        saleToken.safeTransfer(buyer, amount);
 
-        emit Claimed(msg.sender, amount);
+        emit Claimed(buyer, amount);
     }
 
     /// @notice Seller withdraws raised proceeds minus the protocol fee after a successful sale.

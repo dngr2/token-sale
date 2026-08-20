@@ -53,9 +53,32 @@ factory that deploys sales and earns a bounded protocol fee on funds raised.
 forge test
 ```
 
-43 tests: window / per-wallet / hard-cap / allowlist enforcement, success + vesting, failure +
-refund, fee-on-transfer accounting, factory wiring & fees, and a stateful invariant suite
-(payment and sale-token conservation, nothing claimable in a failed sale, exact fee split).
+57 tests: window / per-wallet / hard-cap / allowlist enforcement, success + vesting, failure +
+refund, fee-on-transfer accounting, dust-guard, `claimFor`, view set, factory wiring & fees, and a
+stateful invariant suite (payment and sale-token conservation, no over-claim, nothing claimable in a
+failed sale, exact fee split).
+
+## Deep dive (v2): hardening + claimFor + views
+
+A second security/optimization/feature pass over the shipped contracts.
+
+- **Security review** — verified the two highest-value properties hold: **claim vs refund are mutually
+  exclusive** (`raised` is frozen after `endTime`, so exactly one of `succeeded()`/`failed()` is
+  permanently true), and **seller funding always covers claims** (each buy requires
+  `balanceOf >= soldTokens`, the balance can only grow during the sale, and `withdrawSaleTokens`
+  leaves exactly `soldTokens` on success). No double-claim/refund, no proceeds-on-failure, no
+  unsold+proceeds double-dip. No exploitable bug found.
+- **Hardening (real fix)** — a dust buy whose payment rounds down to **zero** sale tokens
+  (`tokensFor(received) == 0` at a high price) previously took the payment yet credited nothing and
+  could never be claimed. It now reverts `ZeroAmount`. Regression-tested (fails without the guard).
+- **`claimFor(address)`** — permissionless claim that delivers a buyer's vested tokens **to the
+  buyer** (never the caller); enables automated/batched distribution without touching custody.
+- **View set** — `saleState()` (`Pending`/`Active`/`Succeeded`/`Failed`), `refundable(buyer)`, and a
+  bundled `userInfo(buyer)` for frontends.
+- **Gas** — `claim`/`claimFor` cache `claimed[buyer]` to drop a redundant SLOAD on the hot path.
+- **Tests** — 57 total (was 43): dust-guard regression, `claimFor` (delivery/vesting/terminal-state),
+  the view set, plus extended invariants (no over-claim, `claimFor` wired into conservation,
+  `saleState` consistency). Mutation-checked on the dust guard and the vesting math.
 
 ## License
 
